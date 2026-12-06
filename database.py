@@ -175,3 +175,25 @@ async def list_force_join():
 async def create_payment(uid, plan):
     with connect() as db:
         cur = db.execute("INSERT INTO payments(telegram_id,plan) VALUES(?,?)", (uid, plan)); db.commit(); return cur.lastrowid
+
+
+async def get_payment(payment_id):
+    with connect() as db:
+        row = db.execute("SELECT id,telegram_id,plan,status,created_at FROM payments WHERE id=?", (payment_id,)).fetchone()
+        return dict(row) if row else None
+
+async def set_payment_status(payment_id, status, reviewer_id, approved_plan=None):
+    with connect() as db:
+        cur = db.execute(
+            "UPDATE payments SET status=? WHERE id=? AND status='pending'",
+            (status, payment_id)
+        )
+        db.commit()
+        return cur.rowcount == 1
+
+async def list_pending_payments():
+    with connect() as db:
+        return [dict(r) for r in db.execute(
+            "SELECT id,telegram_id,plan,status,created_at FROM payments WHERE status='pending' ORDER BY id DESC"
+        ).fetchall()]
+        
