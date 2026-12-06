@@ -41,12 +41,12 @@ def main_menu():
         [InlineKeyboardButton(
             text="🎬 TikTok Script Generator",
             callback_data="tiktok",
-            style="success",
+            style="primary",
         )],
         [InlineKeyboardButton(
             text="📄 CV Maker",
             callback_data="cv",
-            style="danger",
+            style="primary",
         )],
         [InlineKeyboardButton(
             text="✍️ Caption Generator",
@@ -56,12 +56,12 @@ def main_menu():
         [InlineKeyboardButton(
             text="🎓 Student Assistant",
             callback_data="student",
-            style="success",
+            style="primary",
         )],
         [InlineKeyboardButton(
             text="📢 Business Advert Generator",
             callback_data="business",
-            style="danger",
+            style="primary",
         )],
         [InlineKeyboardButton(
             text="💎 Premium Membership",
@@ -86,7 +86,7 @@ def back_menu():
         [InlineKeyboardButton(
             text="⬅️ Back to Main Menu",
             callback_data="back_home",
-            style="primary",
+            style="danger",
         )]
     ])
 
