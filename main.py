@@ -3,7 +3,7 @@ from datetime import datetime
 from aiohttp import web, ClientSession, ClientTimeout
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeDefault, BotCommandScopeChat
 from aiogram.enums import ChatAction, ChatMemberStatus
 from google import genai
 import database as db
@@ -141,6 +141,57 @@ TOOL_PROMPTS={
 "business":"Create persuasive but truthful business adverts, product descriptions, promotions and sales messages."
 }
 
+CV_INTAKE_PROMPT = ("📄 <b>CV MAKER — DETAILS TO PROVIDE</b>\n\n"
+"Please copy this checklist, fill in what you can, and send it in one message. "
+"If you have no work experience, write <b>No formal work experience yet</b>.\n\n"
+"1. Full name: \n"
+"2. Phone number: \n"
+"3. Email address: \n"
+"4. City and country: \n"
+"5. Career/job you are applying for: \n"
+"6. Professional summary or objective (if you have one): \n"
+"7. Education (school, qualification, course, dates): \n"
+"8. Work experience (job title, employer, duties, dates): \n"
+"9. Skills: \n"
+"10. Certificates/trainings: \n"
+"11. Projects, volunteering or achievements (optional): \n"
+"12. Languages (optional): \n\n"
+"Do not send passwords, bank details or other sensitive information. "
+"I will ask for any important missing details and will never invent qualifications or experience.")
+
+async def configure_bot_commands(bot):
+    # Telegram command names must be lowercase. Admin commands are exposed only
+    # in the command menu for the owner and registered additional admins.
+    user_commands = [
+        BotCommand(command="start", description="Open OMNIMIND AI"),
+        BotCommand(command="clear", description="Clear AI conversation"),
+    ]
+    admin_commands = user_commands + [
+        BotCommand(command="stats", description="View bot statistics"),
+        BotCommand(command="broadcast", description="Broadcast a message to users"),
+        BotCommand(command="addprem", description="Activate Pro/Ultimate membership"),
+        BotCommand(command="delprem", description="Remove premium membership"),
+        BotCommand(command="listperm", description="List premium members"),
+        BotCommand(command="setbank", description="Update bank transfer details"),
+        BotCommand(command="bank", description="View saved bank details"),
+        BotCommand(command="reply", description="Reply to a support user"),
+        BotCommand(command="setforcejoin", description="Add a force-join requirement"),
+        BotCommand(command="delforcejoin", description="Remove a force-join requirement"),
+        BotCommand(command="listforcejoin", description="List force-join requirements"),
+        BotCommand(command="addadmin", description="Add an administrator (owner only)"),
+        BotCommand(command="deladmin", description="Remove an administrator (owner only)"),
+    ]
+    await bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
+    admin_ids = set(await db.list_admins())
+    if OWNER_ID:
+        admin_ids.add(OWNER_ID)
+    for admin_id in admin_ids:
+        try:
+            await bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=admin_id))
+        except Exception as exc:
+            logger.warning("Could not publish admin command menu for %s: %s", admin_id, exc)
+
+
 @dp.message(CommandStart())
 async def start(message:Message,bot:Bot):
     uid=message.from_user.id
@@ -175,6 +226,7 @@ async def open_tool(call:CallbackQuery,bot:Bot):
     await db.set_active_tool(uid,tool)
     intro=f"<b>{FEATURES[tool]}</b>\n\nSend your request here. I'll help you create it."
     if tool=="assistant": intro="🤖 <b>OMNIMIND AI Assistant</b>\n\nSend any question or task. Your conversation is kept in context. Use /clear to clear it."
+    elif tool=="cv": intro=CV_INTAKE_PROMPT
     await call.message.edit_text(intro,reply_markup=back_menu(),parse_mode="HTML"); await call.answer()
 
 @dp.callback_query(F.data=="premium")
@@ -310,15 +362,21 @@ async def listforcejoin(message:Message):
     await message.answer("\n".join(f"{x['chat_id']} — {x['title']} — {x['invite_url']}" for x in items) if items else "No force-join requirements set.")
 
 @dp.message(Command("addadmin"))
-async def addadmin(message:Message):
+async def addadmin(message:Message,bot:Bot):
     if message.from_user.id!=OWNER_ID: await message.answer("Only the owner can add admins."); return
-    try: uid=int(message.text.split()[1]); await db.add_admin(uid); await message.answer(f"Admin added: {uid}")
+    try:
+        uid=int(message.text.split()[1]); await db.add_admin(uid)
+        await configure_bot_commands(bot)
+        await message.answer(f"Admin added: {uid}. Their admin command menu is now available.")
     except (IndexError,ValueError): await message.answer("Usage: /Addadmin USER_ID")
 
 @dp.message(Command("deladmin"))
-async def deladmin(message:Message):
+async def deladmin(message:Message,bot:Bot):
     if message.from_user.id!=OWNER_ID: await message.answer("Only the owner can remove admins."); return
-    try: uid=int(message.text.split()[1]); await db.remove_admin(uid); await message.answer(f"Admin removed: {uid}")
+    try:
+        uid=int(message.text.split()[1]); await db.remove_admin(uid)
+        await bot.set_my_commands([BotCommand(command="start", description="Open OMNIMIND AI"), BotCommand(command="clear", description="Clear AI conversation")], scope=BotCommandScopeChat(chat_id=uid))
+        await message.answer(f"Admin removed: {uid}. Their admin command menu has been removed.")
     except (IndexError,ValueError): await message.answer("Usage: /Deladmin USER_ID")
 
 @dp.message(Command("reply"))
@@ -386,7 +444,9 @@ async def start_health_server():
 async def main():
     if not BOT_TOKEN: raise RuntimeError("BOT_TOKEN environment variable is missing.")
     if not OWNER_ID: raise RuntimeError("OWNER_ID environment variable is missing. Set it to your Telegram numeric ID.")
-    await db.init_db(); bot=Bot(BOT_TOKEN); await start_health_server()
+    await db.init_db(); bot=Bot(BOT_TOKEN)
+    await configure_bot_commands(bot)
+    await start_health_server()
     logger.info("OMNIMIND AI polling started")
     await dp.start_polling(bot)
 
