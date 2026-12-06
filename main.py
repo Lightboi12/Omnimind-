@@ -17,6 +17,7 @@ from aiogram.enums import ChatAction
 from google import genai
 
 from database import (
+import re
     init_db,
     register_user,
     get_user_count,
@@ -58,6 +59,8 @@ dp = Dispatcher()
 SYSTEM_INSTRUCTION = (
     "You are OMNIMIND AI, a helpful, accurate, friendly and professional "
     "general-purpose assistant inside Telegram. Answer clearly and naturally. "
+    "Do not use Markdown formatting. Never use asterisks (*) for bold, italics, "
+    "or bullet points. Use plain headings and bullet character • instead. "
     "Adapt explanations to the user's level. Use concise formatting unless "
     "the user asks for detail. Never claim to have performed actions you did "
     "not perform. If uncertain, say so."
@@ -300,7 +303,21 @@ async def generate_ai_reply(history):
     raise RuntimeError("All configured AI providers failed: " + " | ".join(errors))
 
 
+def clean_ai_formatting(text: str) -> str:
+    """Convert common Markdown asterisk formatting to clean Telegram plain text."""
+    cleaned_lines = []
+    for line in str(text).splitlines():
+        # Replace Markdown bullet markers with a normal bullet character.
+        line = re.sub(r"^(\\s*)\\*\\s+", r"\\1• ", line)
+        # Remove bold/italic Markdown markers without removing the words.
+        line = line.replace("**", "").replace("__", "")
+        line = line.replace("*", "")
+        cleaned_lines.append(line)
+    return "\\n".join(cleaned_lines).strip()
+
+
 async def send_long_message(message: Message, text: str):
+    text = clean_ai_formatting(text)
     chunks = []
     remaining = text
     while len(remaining) > 3900:
