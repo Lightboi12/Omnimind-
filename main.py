@@ -48,6 +48,13 @@ def back_menu(): return InlineKeyboardMarkup(inline_keyboard=[[button("⬅️ Ba
 def premium_menu():
     return InlineKeyboardMarkup(inline_keyboard=[[button("Pro — ₦1,000/month","buy_pro")],[button("Ultimate — ₦2,500/month","buy_ultimate")],[button("⬅️ Back","back_home","danger")]])
 
+def payment_review_keyboard(payment_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [button("✅ Approve Pro — 30 days", f"payapprove:{payment_id}:PRO:30", "success")],
+        [button("✅ Approve Ultimate — 30 days", f"payapprove:{payment_id}:ULTIMATE:30", "success")],
+        [button("❌ Reject payment", f"payreject:{payment_id}", "danger")],
+    ])
+
 def clean_ai_formatting(text):
     # Normalize actual newlines; remove Markdown markers without collapsing whitespace.
     value=str(text or "").replace("\r\n","\n").replace("\r","\n")
@@ -245,6 +252,7 @@ async def configure_bot_commands(bot):
         BotCommand(command="listperm", description="List premium members"),
         BotCommand(command="setbank", description="Update bank transfer details"),
         BotCommand(command="bank", description="View saved bank details"),
+        BotCommand(command="payments", description="List pending payment proofs"),
         BotCommand(command="reply", description="Reply to a support user"),
         BotCommand(command="setforcejoin", description="Add a force-join requirement"),
         BotCommand(command="delforcejoin", description="Remove a force-join requirement"),
@@ -314,7 +322,7 @@ async def buy_plan(call:CallbackQuery,bot:Bot):
     if not all((bank,acct,number)):
         await call.answer("Payment details are not available yet. Please contact support.",show_alert=True); return
     payment_id=await db.create_payment(call.from_user.id,plan)
-    await call.message.answer(f"💳 <b>{plan} PAYMENT</b>\n\nAmount: <b>{'₦1,000' if plan=='PRO' else '₦2,500'}</b>\nBank: {bank}\nAccount name: {acct}\nAccount number: <code>{number}</code>\n\nAfter transferring, send your payment receipt/screenshot here with caption: <code>PAYMENT {payment_id}</code>.\n\nPremium is activated only after the owner verifies the money in the bank account.",parse_mode="HTML")
+    await call.message.answer(f"💳 <b>{plan} PAYMENT</b>\n\nAmount: <b>{'₦1,000' if plan=='PRO' else '₦2,500'}</b>\nBank: {bank}\nAccount name: {acct}\nAccount number: <code>{number}</code>\n\nAfter transferring, send your receipt/screenshot in this chat with the caption: <code>PAYMENT {payment_id}</code>.\n\nAn admin will review it and choose Pro or Ultimate. Premium is activated only after the money is confirmed in the bank account.",parse_mode="HTML")
     await call.answer("Payment instructions sent")
 
 @dp.callback_query(F.data=="account")
@@ -398,6 +406,15 @@ async def listperm(message:Message):
     out="\n".join(f"{r['telegram_id']} — {r['plan']} — expires {r['expires_at']}" for r in rows)
     await send_text(message,"💎 ACTIVE PREMIUM\n\n"+out)
 
+@dp.message(Command("payments"))
+async def pending_payments(message:Message):
+    if not await admin_check(message): return
+    rows=await db.list_pending_payments()
+    if not rows:
+        await message.answer("There are no pending payment proofs."); return
+    text="\n".join(f"Ref {r['id']} — user {r['telegram_id']} — {r['plan']} — {r['created_at']}" for r in rows)
+    await send_text(message,"💳 PENDING PAYMENTS\n\n"+text)
+
 @dp.message(Command("setbank"))
 async def setbank(message:Message):
     if not await admin_check(message): return
@@ -412,12 +429,48 @@ async def bank(message:Message):
     await message.answer(f"Bank: {await db.get_setting('bank_name','Not set')}\nAccount name: {await db.get_setting('bank_account_name','Not set')}\nAccount number: {await db.get_setting('bank_account_number','Not set')}")
 
 @dp.message(Command("setforcejoin"))
-async def setforcejoin(message:Message):
+async def setforcejoin(message:Message, bot:Bot):
     if not await admin_check(message): return
-    raw=message.text.partition(" ")[2]
-    parts=[x.strip() for x in raw.split("|")]
-    if len(parts)!=3: await message.answer("Usage: /Setforcejoin @channel_or_group | Display name | https://t.me/join_link"); return
-    await db.add_force_join(parts[0],parts[1],parts[2]); await message.answer("✅ Force-join requirement saved. Make the bot an admin/member able to check membership in that chat.")
+    raw = message.text.partition(" ")[2].strip()
+    if not raw or len(raw.split()) != 1 or not raw.startswith("@"):
+        await message.answer("Usage: /Setforcejoin @channel\n\nUse the public username of the channel or group. The bot will fetch its title and join link automatically.")
+        return
+
+    try:
+        chat = await bot.get_chat(raw)
+        chat_id = str(chat.id)
+        title = chat.title or raw.lstrip("@")
+
+        # Membership checks require the bot to be an administrator in the target chat.
+        bot_member = await bot.get_chat_member(chat.id, bot.id)
+        if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            await message.answer("❌ I found the chat, but I'm not an administrator there. Add me as an administrator, then try again.")
+            return
+
+        # Public chats have a stable t.me username link. For private chats,
+        # ask Telegram for an invite link the bot is permitted to create.
+        if getattr(chat, "username", None):
+            invite_url = f"https://t.me/{chat.username}"
+        else:
+            try:
+                invite_url = await bot.export_chat_invite_link(chat.id)
+            except Exception:
+                await message.answer("❌ I found the chat, but Telegram wouldn't let me create an invite link. Give me permission to invite users, or use a public @username.")
+                return
+
+        await db.add_force_join(chat_id, title, invite_url)
+        await message.answer(
+            f"✅ Force-join requirement added.\n\n"
+            f"Chat: {title}\n"
+            f"Username: {raw}\n\n"
+            "Users must join this chat before using the bot."
+        )
+    except Exception as exc:
+        logger.warning("Could not configure force-join for %s: %s", raw, exc)
+        await message.answer(
+            "❌ I couldn't access that channel or group. Check the @username, "
+            "make sure I'm already an administrator there, and try again."
+        )
 
 @dp.message(Command("delforcejoin"))
 async def delforcejoin(message:Message):
@@ -463,14 +516,77 @@ async def payment_proof(message:Message,bot:Bot):
     caption=message.caption or ""
     if not caption.upper().startswith("PAYMENT "):
         return
-    if not OWNER_ID: return
-    try: payment_id=int(caption.split()[1])
-    except (IndexError,ValueError): await message.answer("Invalid payment reference. Please use the reference shown in payment instructions."); return
+    try:
+        payment_id=int(caption.split()[1])
+    except (IndexError,ValueError):
+        await message.answer("Invalid payment reference. Please use the PAYMENT number shown in your payment instructions.")
+        return
+    payment=await db.get_payment(payment_id)
+    if not payment or int(payment["telegram_id"]) != message.from_user.id:
+        await message.answer("I couldn't match that payment reference to your account. Please open Premium Membership and use your latest payment reference.")
+        return
+    if payment["status"] != "pending":
+        await message.answer("This payment reference has already been reviewed. If you need help, contact support.")
+        return
+    if not OWNER_ID:
+        await message.answer("Payment review is temporarily unavailable. Please contact support.")
+        return
     try:
         await bot.forward_message(OWNER_ID,message.chat.id,message.message_id)
-        await bot.send_message(OWNER_ID,f"💳 Payment proof submitted. Reference: {payment_id}\nUser: {message.from_user.id}\nVerify the actual bank credit before granting premium. Use /Addprem {message.from_user.id} PRO 30 or /Addprem {message.from_user.id} ULTIMATE 30")
-        await message.answer("✅ Your payment proof has been sent to the owner for manual verification. Premium is not active until the transfer is confirmed.")
-    except Exception: logger.exception("Payment proof forwarding failed"); await message.answer("I couldn't forward the proof. Please contact support.")
+        await bot.send_message(
+            OWNER_ID,
+            f"💳 PAYMENT PROOF — PENDING REVIEW\nReference: {payment_id}\nUser: {message.from_user.id}\nRequested plan: {payment['plan']}\n\nCheck your bank account before approving. Choose the plan and activation duration below.",
+            reply_markup=payment_review_keyboard(payment_id)
+        )
+        await message.answer("✅ Your payment proof has been sent for manual review. Your subscription will only activate after an admin confirms the money has arrived in the bank account.")
+    except Exception:
+        logger.exception("Payment proof forwarding failed")
+        await message.answer("I couldn't forward the proof. Please contact support.")
+
+@dp.callback_query(F.data.startswith("payapprove:"))
+async def approve_payment(call:CallbackQuery):
+    if not await is_admin(call.from_user.id):
+        await call.answer("Admin only.",show_alert=True); return
+    try:
+        _,raw_id,plan,raw_days=call.data.split(":")
+        payment_id=int(raw_id); days=int(raw_days); plan=plan.upper()
+        if plan not in ("PRO","ULTIMATE") or not 1 <= days <= 3650: raise ValueError
+    except ValueError:
+        await call.answer("Invalid approval request.",show_alert=True); return
+    payment=await db.get_payment(payment_id)
+    if not payment or payment["status"] != "pending":
+        await call.answer("This payment has already been reviewed.",show_alert=True); return
+    # A reviewer may grant either plan, but the bank transfer must be confirmed first.
+    changed=await db.set_payment_status(payment_id,"approved",call.from_user.id,plan)
+    if not changed:
+        await call.answer("This payment has already been reviewed.",show_alert=True); return
+    uid=int(payment["telegram_id"])
+    await db.set_subscription(uid,plan,days,call.from_user.id)
+    try:
+        await call.bot.send_message(uid,f"🎉 Your {plan} membership has been activated for {days} days. Enjoy OMNIMIND AI!")
+    except Exception:
+        logger.warning("Could not notify user %s after premium approval",uid)
+    await call.message.edit_reply_markup(reply_markup=None)
+    await call.message.answer(f"✅ Payment {payment_id} approved. {plan} activated for user {uid} for {days} days.")
+    await call.answer("Subscription activated")
+
+@dp.callback_query(F.data.startswith("payreject:"))
+async def reject_payment(call:CallbackQuery):
+    if not await is_admin(call.from_user.id):
+        await call.answer("Admin only.",show_alert=True); return
+    try: payment_id=int(call.data.split(":")[1])
+    except (IndexError,ValueError): await call.answer("Invalid payment reference.",show_alert=True); return
+    payment=await db.get_payment(payment_id)
+    if not payment or payment["status"] != "pending":
+        await call.answer("This payment has already been reviewed.",show_alert=True); return
+    changed=await db.set_payment_status(payment_id,"rejected",call.from_user.id)
+    if not changed:
+        await call.answer("This payment has already been reviewed.",show_alert=True); return
+    try: await call.bot.send_message(int(payment["telegram_id"]),"❌ Your payment proof was not approved. Please contact support if you believe this is a mistake.")
+    except Exception: pass
+    await call.message.edit_reply_markup(reply_markup=None)
+    await call.message.answer(f"Payment {payment_id} rejected. No premium access was activated.")
+    await call.answer("Payment rejected")
 
 @dp.message(F.text)
 async def user_text(message:Message,bot:Bot):
@@ -528,3 +644,4 @@ async def main():
     await dp.start_polling(bot)
 
 if __name__=="__main__": asyncio.run(main())
+                       
