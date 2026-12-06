@@ -1,501 +1,393 @@
-import os
-import sys
-import asyncio
-import logging
+import os, sys, asyncio, logging, re
+from datetime import datetime
 from aiohttp import web, ClientSession, ClientTimeout
-
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import (
-    Message,
-    CallbackQuery,
-    InlineKeyboardMarkup,
-    InlineKeyboardButton,
-)
-from aiogram.enums import ChatAction
-
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.enums import ChatAction, ChatMemberStatus
 from google import genai
+import database as db
 
-import re
-
-from database import (
-    init_db,
-    register_user,
-    get_user_count,
-    set_active_tool,
-    get_active_tool,
-    add_chat_message,
-    get_chat_history,
-    clear_chat_history,
-)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 logger = logging.getLogger("omnimind-ai")
-
-print("PYTHON EXECUTABLE:", sys.executable, flush=True)
-
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
 PORT = int(os.getenv("PORT", "10000"))
+OPENROUTER_API_KEY=os.getenv("OPENROUTER_API_KEY","").strip(); OPENROUTER_MODEL=os.getenv("OPENROUTER_MODEL","").strip()
+GROQ_API_KEY=os.getenv("GROQ_API_KEY","").strip(); GROQ_MODEL=os.getenv("GROQ_MODEL","").strip()
+GEMINI_API_KEY=os.getenv("GEMINI_API_KEY","").strip(); GEMINI_MODEL=os.getenv("GEMINI_MODEL","").strip()
+CEREBRAS_API_KEY=os.getenv("CEREBRAS_API_KEY","").strip(); CEREBRAS_MODEL=os.getenv("CEREBRAS_MODEL","").strip()
+dp=Dispatcher()
 
-# Four-provider fallback chain, matching Anonymous™ Mini:
-# 1. OpenRouter -> 2. Groq -> 3. Gemini -> 4. Cerebras
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "").strip()
+BASE_SYSTEM = ("You are OMNIMIND AI, a helpful, accurate and professional assistant in Telegram. "
+"Use readable plain text. Preserve paragraph breaks and blank lines. Put headings on their own lines. "
+"Put each bullet on a separate line using •. Put numbered steps on separate lines. "
+"Never join paragraphs together. Do not use Markdown asterisks, bold or italic markers. "
+"Keep normal spaces between all words. Do not output literal backslash-n characters.")
+FEATURES={"assistant":"AI Assistant", "tiktok":"TikTok Script Generator", "cv":"CV Maker", "caption":"Caption Generator", "student":"Student Assistant", "business":"Business Advert Generator"}
+FREE_LIMITS={"assistant":5,"tiktok":2,"student":5}
+PRO_LIMITS={"assistant":100,"tiktok":20,"cv":10,"caption":50,"student":100,"business":30}
+PAID_ONLY={"cv","caption","business"}
 
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-GROQ_MODEL = os.getenv("GROQ_MODEL", "").strip()
+WELCOME_TEXT=("🧠 <b>WELCOME TO OMNIMIND AI</b>\n\nYour personal AI-powered productivity platform.\nCreate, learn, work and grow with one assistant.\nChoose a tool below to get started.\n\n<i>Powered by omnimind</i>")
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()
-
-CEREBRAS_API_KEY = os.getenv("CEREBRAS_API_KEY", "").strip()
-CEREBRAS_MODEL = os.getenv("CEREBRAS_MODEL", "").strip()
-
-dp = Dispatcher()
-
-SYSTEM_INSTRUCTION = (
-    "You are OMNIMIND AI, a helpful, accurate, friendly and professional "
-    "general-purpose assistant inside Telegram. Answer clearly and naturally. "
-    "Do not use Markdown formatting. Never use asterisks (*) for bold, italics, "
-    "or bullet points. Use plain headings and bullet character • instead. "
-    "Adapt explanations to the user's level. Use concise formatting unless "
-    "the user asks for detail. Never claim to have performed actions you did "
-    "not perform. If uncertain, say so."
-)
-
-
+def button(text, data, style="primary"):
+    return InlineKeyboardButton(text=text, callback_data=data, style=style)
 def main_menu():
-    # Approved OMNIMIND palette: feature buttons blue, account green,
-    # support red, and Back button red.
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🤖 AI Assistant", callback_data="assistant", style="primary")],
-        [InlineKeyboardButton(text="🎬 TikTok Script Generator", callback_data="tiktok", style="primary")],
-        [InlineKeyboardButton(text="📄 CV Maker", callback_data="cv", style="primary")],
-        [InlineKeyboardButton(text="✍️ Caption Generator", callback_data="caption", style="primary")],
-        [InlineKeyboardButton(text="🎓 Student Assistant", callback_data="student", style="primary")],
-        [InlineKeyboardButton(text="📢 Business Advert Generator", callback_data="business", style="primary")],
-        [InlineKeyboardButton(text="💎 Premium Membership", callback_data="premium", style="primary")],
-        [InlineKeyboardButton(text="👤 My Account", callback_data="account", style="success")],
-        [InlineKeyboardButton(text="💰 My Wallet", callback_data="wallet", style="primary")],
-        [InlineKeyboardButton(text="📊 Usage Statistics", callback_data="usage", style="primary")],
-        [InlineKeyboardButton(text="🆘 Help & Support", callback_data="help", style="danger")],
-    ])
+    rows=[[button("🤖 AI Assistant","assistant")],[button("🎬 TikTok Script Generator","tiktok")],[button("📄 CV Maker","cv")],[button("✍️ Caption Generator","caption")],[button("🎓 Student Assistant","student")],[button("📢 Business Advert Generator","business")],[button("💎 Premium Membership","premium")],[button("👤 My Account","account","success")],[button("💰 My Wallet","wallet")],[button("📊 Usage Statistics","usage")],[button("🆘 Help & Support","help","danger")]]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+def back_menu(): return InlineKeyboardMarkup(inline_keyboard=[[button("⬅️ Back to Main Menu","back_home","danger")]])
+def premium_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[[button("Pro — ₦1,000/month","buy_pro")],[button("Ultimate — ₦2,500/month","buy_ultimate")],[button("⬅️ Back","back_home","danger")]])
 
+def clean_ai_formatting(text):
+    # Normalize actual newlines; remove Markdown markers without collapsing whitespace.
+    value=str(text or "").replace("\r\n","\n").replace("\r","\n")
+    lines=[]
+    for line in value.split("\n"):
+        line=re.sub(r"^([ \t]*)\*[ \t]+",r"\1• ",line)
+        line=line.replace("**","").replace("__","").replace("*","")
+        lines.append(line.rstrip())
+    # Keep intentional blank lines, but avoid huge vertical gaps.
+    value=re.sub(r"\n{3,}","\n\n","\n".join(lines)).strip()
+    return value
 
-def back_menu():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(
-            text="⬅️ Back to Main Menu",
-            callback_data="back_home",
-            style="danger",
-        )]
-    ])
+async def send_text(message, text):
+    text=clean_ai_formatting(text)
+    while len(text)>3900:
+        cut=text.rfind("\n",0,3900)
+        if cut<1200: cut=3900
+        await message.answer(text[:cut],parse_mode=None)
+        text=text[cut:].lstrip("\n")
+    if text: await message.answer(text,parse_mode=None)
 
+async def is_admin(uid): return await db.is_admin(uid,OWNER_ID)
+async def owner_only(uid): return uid==OWNER_ID
 
-WELCOME_TEXT = (
-    "🧠 <b>WELCOME TO OMNIMIND AI</b>\n\n"
-    "Your personal AI-powered productivity platform.\n"
-    "Create, learn, work and grow with one assistant.\n"
-    "Choose a tool below to get started.\n\n"
-    "<i>Powered by omnimind</i>"
-)
+async def force_join_ok(bot, uid):
+    if uid==OWNER_ID: return True
+    requirements=await db.list_force_join()
+    for item in requirements:
+        try:
+            member=await bot.get_chat_member(item["chat_id"],uid)
+            if member.status in (ChatMemberStatus.LEFT,ChatMemberStatus.KICKED): return False
+        except Exception as exc:
+            logger.warning("Force-join check failed for %s: %s",item["chat_id"],exc)
+            return False
+    return True
 
+async def force_join_prompt(message, bot):
+    items=await db.list_force_join()
+    rows=[]
+    for item in items:
+        rows.append([InlineKeyboardButton(text="Join: "+item["title"][:45],url=item["invite_url"])])
+    rows.append([button("✅ I've Joined — Verify","verify_join")])
+    await message.answer("🔐 <b>Membership Required</b>\n\nPlease join every channel and group below, then tap Verify to continue.",reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),parse_mode="HTML")
 
-TOOL_MESSAGES = {
-    "tiktok": (
-        "🎬 <b>TikTok Script Generator</b>\n\n"
-        "Create video concepts, scene-by-scene scripts, hooks and narration.\n\n"
-        "This tool will be activated in a later development stage."
-    ),
-    "cv": (
-        "📄 <b>CV Maker</b>\n\n"
-        "Build a professional CV and export it as a PDF.\n\n"
-        "This tool will be activated in a later development stage."
-    ),
-    "caption": (
-        "✍️ <b>Caption Generator</b>\n\n"
-        "Create engaging captions and hashtags for your social platforms.\n\n"
-        "This tool will be activated in a later development stage."
-    ),
-    "student": (
-        "🎓 <b>Student Assistant</b>\n\n"
-        "Get clear explanations, revision notes and practice quizzes.\n\n"
-        "This tool will be activated in a later development stage."
-    ),
-    "business": (
-        "📢 <b>Business Advert Generator</b>\n\n"
-        "Create promotional messages and adverts for products and services.\n\n"
-        "This tool will be activated in a later development stage."
-    ),
-    "premium": (
-        "💎 <b>OMNIMIND PREMIUM</b>\n\n"
-        "Pro and Ultimate subscriptions will be introduced after the core tools."
-    ),
-    "account": (
-        "👤 <b>My Account</b>\n\n"
-        "Telegram ID: <code>{user_id}</code>\n"
-        "Plan: Free\n"
-        "Your account details will expand as more features are added."
-    ),
-    "wallet": (
-        "💰 <b>My Wallet</b>\n\n"
-        "Your wallet and payment history will appear here when the payment "
-        "system is introduced."
-    ),
-    "usage": (
-        "📊 <b>Usage Statistics</b>\n\n"
-        "Your daily tool usage will appear here as usage tracking is added."
-    ),
-    "help": (
-        "🆘 <b>Help &amp; Support</b>\n\n"
-        "Choose a tool from the main menu. If you need help, contact the bot owner."
-    ),
+async def access_status(uid, tool, bot=None):
+    # Owner/admins bypass plans and quotas, but only owner bypasses force-join.
+    if bot and not await force_join_ok(bot,uid): return False,"forcejoin"
+    if await is_admin(uid): return True,"admin"
+    sub=await db.get_subscription(uid)
+    plan=sub["plan"] if sub else "FREE"
+    if tool in PAID_ONLY and not sub: return False,"paid"
+    limit=(PRO_LIMITS.get(tool) if plan=="PRO" else None) if sub else FREE_LIMITS.get(tool)
+    if limit is None: return True,"ok"
+    used=await db.get_usage(uid,tool)
+    if used>=limit: return False,"limit"
+    return True,"ok"
+
+async def ask_openai_compatible(name,url,key,model,history,system):
+    if not key or not model: raise RuntimeError(name+" is not configured")
+    payload={"model":model,"messages":[{"role":"system","content":system}]+history,"temperature":0.7,"max_tokens":2200}
+    headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"}
+    if name=="OpenRouter": headers.update({"HTTP-Referer":"https://omnimind-ai.onrender.com","X-Title":"OMNIMIND AI"})
+    async with ClientSession(timeout=ClientTimeout(total=55)) as session:
+        async with session.post(url,json=payload,headers=headers) as resp:
+            body=await resp.json(content_type=None)
+            if resp.status>=400: raise RuntimeError(f"{name} error {resp.status}: {str(body)[:250]}")
+            content=body.get("choices",[{}])[0].get("message",{}).get("content","")
+            if isinstance(content,list): content="\n".join(x.get("text","") for x in content if isinstance(x,dict))
+            if not str(content).strip(): raise RuntimeError(name+" returned an empty response")
+            return str(content).strip()
+
+async def generate_ai(history, system):
+    providers=[("OpenRouter",OPENROUTER_API_KEY,OPENROUTER_MODEL,lambda:ask_openai_compatible("OpenRouter","https://openrouter.ai/api/v1/chat/completions",OPENROUTER_API_KEY,OPENROUTER_MODEL,history,system)),
+    ("Groq",GROQ_API_KEY,GROQ_MODEL,lambda:ask_openai_compatible("Groq","https://api.groq.com/openai/v1/chat/completions",GROQ_API_KEY,GROQ_MODEL,history,system)),
+    ("Gemini",GEMINI_API_KEY,GEMINI_MODEL,None),
+    ("Cerebras",CEREBRAS_API_KEY,CEREBRAS_MODEL,lambda:ask_openai_compatible("Cerebras","https://api.cerebras.ai/v1/chat/completions",CEREBRAS_API_KEY,CEREBRAS_MODEL,history,system))]
+    errors=[]
+    for name,key,model,call in providers:
+        if not key or not model: continue
+        try:
+            if name=="Gemini":
+                client=genai.Client(api_key=key)
+                contents=[{"role":"model" if x["role"]=="assistant" else "user","parts":[{"text":x["content"]}]} for x in history]
+                response=await client.aio.models.generate_content(model=model,contents=contents,config={"system_instruction":system,"temperature":0.7,"max_output_tokens":2200})
+                answer=(response.text or "").strip()
+                if not answer: raise RuntimeError("Gemini returned an empty response")
+            else: answer=await call()
+            return answer,name
+        except Exception as e:
+            logger.warning("%s failed: %s",name,e); errors.append(name+": "+str(e)[:180])
+    raise RuntimeError("No AI provider succeeded. "+(" | ".join(errors) if errors else "Configure an API key and model in Render."))
+
+TOOL_PROMPTS={
+"assistant":"Answer the user's request naturally and accurately.",
+"tiktok":"Act as a viral short-form video scriptwriter. Create a strong hook, scene-by-scene visuals, narration, and a caption. Ask a brief clarifying question only if essential.",
+"student":"Act as a patient tutor. Explain step by step at the student's level. Show workings for calculations and give a short recap.",
+"cv":"Act as a professional CV writer. Collect missing details if needed and create a clean, truthful, ATS-friendly CV. Never invent experience or qualifications.",
+"caption":"Generate engaging platform-appropriate captions and relevant hashtags. Ask what platform or topic only if missing.",
+"business":"Create persuasive but truthful business adverts, product descriptions, promotions and sales messages."
 }
 
-
-async def ask_openai_compatible(provider_name, api_url, api_key, model, history):
-    if not api_key:
-        raise RuntimeError(f"{provider_name} API key is not configured.")
-    if not model:
-        raise RuntimeError(f"{provider_name} model is not configured.")
-
-    messages = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
-    messages.extend(history)
-
-    payload = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0.7,
-        "max_tokens": 1800,
-    }
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-
-    if provider_name == "OpenRouter":
-        headers["HTTP-Referer"] = "https://omnimind-ai.onrender.com"
-        headers["X-Title"] = "OMNIMIND AI"
-
-    timeout = ClientTimeout(total=50)
-    async with ClientSession(timeout=timeout) as session:
-        async with session.post(
-            api_url,
-            json=payload,
-            headers=headers,
-        ) as response:
-            body = await response.json(content_type=None)
-            if response.status >= 400:
-                raise RuntimeError(
-                    f"{provider_name} API error {response.status}: {str(body)[:400]}"
-                )
-
-            answer = (
-                body.get("choices", [{}])[0]
-                .get("message", {})
-                .get("content", "")
-            )
-            if isinstance(answer, list):
-                answer = "\n".join(
-                    part.get("text", "") for part in answer
-                    if isinstance(part, dict)
-                )
-            answer = str(answer).strip()
-            if not answer:
-                raise RuntimeError(f"{provider_name} returned an empty response.")
-            return answer
-
-
-async def ask_gemini(history):
-    if not GEMINI_API_KEY:
-        raise RuntimeError("Gemini API key is not configured.")
-    if not GEMINI_MODEL:
-        raise RuntimeError("Gemini model is not configured.")
-
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    contents = []
-    for item in history:
-        role = "model" if item["role"] == "assistant" else "user"
-        contents.append({
-            "role": role,
-            "parts": [{"text": item["content"]}],
-        })
-
-    response = await client.aio.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=contents,
-        config={
-            "system_instruction": SYSTEM_INSTRUCTION,
-            "temperature": 0.7,
-            "max_output_tokens": 1800,
-        },
-    )
-    answer = (response.text or "").strip()
-    if not answer:
-        raise RuntimeError("Gemini returned an empty response.")
-    return answer
-
-
-async def generate_ai_reply(history):
-    providers = [
-        (
-            "OpenRouter",
-            lambda: ask_openai_compatible(
-                "OpenRouter",
-                "https://openrouter.ai/api/v1/chat/completions",
-                OPENROUTER_API_KEY,
-                OPENROUTER_MODEL,
-                history,
-            ),
-            bool(OPENROUTER_API_KEY and OPENROUTER_MODEL),
-        ),
-        (
-            "Groq",
-            lambda: ask_openai_compatible(
-                "Groq",
-                "https://api.groq.com/openai/v1/chat/completions",
-                GROQ_API_KEY,
-                GROQ_MODEL,
-                history,
-            ),
-            bool(GROQ_API_KEY and GROQ_MODEL),
-        ),
-        (
-            "Gemini",
-            lambda: ask_gemini(history),
-            bool(GEMINI_API_KEY and GEMINI_MODEL),
-        ),
-        (
-            "Cerebras",
-            lambda: ask_openai_compatible(
-                "Cerebras",
-                "https://api.cerebras.ai/v1/chat/completions",
-                CEREBRAS_API_KEY,
-                CEREBRAS_MODEL,
-                history,
-            ),
-            bool(CEREBRAS_API_KEY and CEREBRAS_MODEL),
-        ),
-    ]
-
-    errors = []
-    for provider_name, request_function, configured in providers:
-        if not configured:
-            logger.info("Skipping %s: API key or model is not configured.", provider_name)
-            continue
-
-        try:
-            answer = await request_function()
-            logger.info("AI request succeeded using %s.", provider_name)
-            return answer, provider_name
-        except Exception as exc:
-            logger.warning("%s failed; trying next provider: %s", provider_name, exc)
-            errors.append(f"{provider_name}: {exc}")
-
-    if not errors:
-        raise RuntimeError(
-            "No AI provider is fully configured. Add each provider's API key "
-            "and model name in Render Environment."
-        )
-    raise RuntimeError("All configured AI providers failed: " + " | ".join(errors))
-
-
-def clean_ai_formatting(text: str) -> str:
-    """Convert common Markdown asterisk formatting to clean Telegram plain text."""
-    cleaned_lines = []
-    for line in str(text).splitlines():
-        # Replace Markdown bullet markers with a normal bullet character.
-        line = re.sub(r"^(\\s*)\\*\\s+", r"\\1• ", line)
-        # Remove bold/italic Markdown markers without removing the words.
-        line = line.replace("**", "").replace("__", "")
-        line = line.replace("*", "")
-        cleaned_lines.append(line)
-    return "\\n".join(cleaned_lines).strip()
-
-
-async def send_long_message(message: Message, text: str):
-    text = clean_ai_formatting(text)
-    chunks = []
-    remaining = text
-    while len(remaining) > 3900:
-        split_at = remaining.rfind("\n", 0, 3900)
-        if split_at < 1500:
-            split_at = 3900
-        chunks.append(remaining[:split_at])
-        remaining = remaining[split_at:].lstrip()
-    if remaining:
-        chunks.append(remaining)
-
-    for chunk in chunks:
-        await message.answer(chunk, parse_mode=None)
-
-
 @dp.message(CommandStart())
-async def start(message: Message):
-    await register_user(message.from_user.id, message.from_user.username or "")
-    await set_active_tool(message.from_user.id, "main")
-    await message.answer(
-        WELCOME_TEXT,
-        reply_markup=main_menu(),
-        parse_mode="HTML",
-    )
+async def start(message:Message,bot:Bot):
+    uid=message.from_user.id
+    await db.register_user(uid,message.from_user.username or "")
+    await db.set_active_tool(uid,"main")
+    if not await force_join_ok(bot,uid): return await force_join_prompt(message,bot)
+    await message.answer(WELCOME_TEXT,reply_markup=main_menu(),parse_mode="HTML")
 
+@dp.callback_query(F.data=="verify_join")
+async def verify_join(call:CallbackQuery,bot:Bot):
+    if await force_join_ok(bot,call.from_user.id):
+        await call.message.edit_text(WELCOME_TEXT,reply_markup=main_menu(),parse_mode="HTML")
+        await call.answer("Membership verified")
+    else: await call.answer("You still need to join every required channel/group.",show_alert=True)
+
+@dp.callback_query(F.data=="back_home")
+async def back_home(call:CallbackQuery,bot:Bot):
+    if not await force_join_ok(bot,call.from_user.id):
+        await call.answer("Join the required channels/groups first.",show_alert=True); return
+    await db.set_active_tool(call.from_user.id,"main")
+    await call.message.edit_text(WELCOME_TEXT,reply_markup=main_menu(),parse_mode="HTML"); await call.answer()
+
+@dp.callback_query(F.data.in_(set(FEATURES)))
+async def open_tool(call:CallbackQuery,bot:Bot):
+    uid=call.from_user.id; tool=call.data
+    ok,reason=await access_status(uid,tool,bot)
+    if not ok:
+        if reason=="forcejoin": await call.message.answer("🔐 Join all required channels/groups first."); await force_join_prompt(call.message,bot)
+        elif reason=="paid": await call.answer("This tool is available to Pro and Ultimate members.",show_alert=True)
+        else: await call.answer("Daily limit reached. Upgrade your plan for more access.",show_alert=True)
+        return
+    await db.set_active_tool(uid,tool)
+    intro=f"<b>{FEATURES[tool]}</b>\n\nSend your request here. I'll help you create it."
+    if tool=="assistant": intro="🤖 <b>OMNIMIND AI Assistant</b>\n\nSend any question or task. Your conversation is kept in context. Use /clear to clear it."
+    await call.message.edit_text(intro,reply_markup=back_menu(),parse_mode="HTML"); await call.answer()
+
+@dp.callback_query(F.data=="premium")
+async def premium(call:CallbackQuery,bot:Bot):
+    if not await force_join_ok(bot,call.from_user.id): await call.answer("Join required channels/groups first.",show_alert=True); return
+    await db.set_active_tool(call.from_user.id,"main")
+    await call.message.edit_text("💎 <b>OMNIMIND PREMIUM</b>\n\n<b>Pro — ₦1,000/month</b>\nAccess to all tools with limited usage.\n\n<b>Ultimate — ₦2,500/month</b>\nUnlimited usage across all tools while active.\n\nChoose a plan to view the current bank transfer details.",reply_markup=premium_menu(),parse_mode="HTML"); await call.answer()
+
+@dp.callback_query(F.data.in_({"buy_pro","buy_ultimate"}))
+async def buy_plan(call:CallbackQuery,bot:Bot):
+    if not await force_join_ok(bot,call.from_user.id): await call.answer("Join required channels/groups first.",show_alert=True); return
+    plan="PRO" if call.data=="buy_pro" else "ULTIMATE"
+    bank=await db.get_setting("bank_name"); acct=await db.get_setting("bank_account_name"); number=await db.get_setting("bank_account_number")
+    if not all((bank,acct,number)):
+        await call.answer("Payment details are not available yet. Please contact support.",show_alert=True); return
+    payment_id=await db.create_payment(call.from_user.id,plan)
+    await call.message.answer(f"💳 <b>{plan} PAYMENT</b>\n\nAmount: <b>{'₦1,000' if plan=='PRO' else '₦2,500'}</b>\nBank: {bank}\nAccount name: {acct}\nAccount number: <code>{number}</code>\n\nAfter transferring, send your payment receipt/screenshot here with caption: <code>PAYMENT {payment_id}</code>.\n\nPremium is activated only after the owner verifies the money in the bank account.",parse_mode="HTML")
+    await call.answer("Payment instructions sent")
+
+@dp.callback_query(F.data=="account")
+async def account(call:CallbackQuery,bot:Bot):
+    uid=call.from_user.id
+    if not await force_join_ok(bot,uid): await call.answer("Join required channels/groups first.",show_alert=True); return
+    sub=await db.get_subscription(uid); plan=sub["plan"] if sub else "Free"
+    expiry=sub["expires_at"] if sub else "—"
+    await call.message.edit_text(f"👤 <b>My Account</b>\n\nTelegram ID: <code>{uid}</code>\nPlan: <b>{plan}</b>\nExpires: {expiry}",reply_markup=back_menu(),parse_mode="HTML"); await call.answer()
+
+@dp.callback_query(F.data=="wallet")
+async def wallet(call:CallbackQuery,bot:Bot):
+    if not await force_join_ok(bot,call.from_user.id): await call.answer("Join required channels/groups first.",show_alert=True); return
+    await call.message.edit_text("💰 <b>My Wallet</b>\n\nPremium purchases are handled by manual bank transfer verification. Open Premium Membership to view payment details.",reply_markup=back_menu(),parse_mode="HTML"); await call.answer()
+
+@dp.callback_query(F.data=="usage")
+async def usage(call:CallbackQuery,bot:Bot):
+    uid=call.from_user.id
+    if not await force_join_ok(bot,uid): await call.answer("Join required channels/groups first.",show_alert=True); return
+    lines=[]
+    for tool in FEATURES:
+        used=await db.get_usage(uid,tool); lines.append(f"• {FEATURES[tool]}: {used} used today")
+    await call.message.edit_text("📊 <b>Today's Usage</b>\n\n"+"\n".join(lines),reply_markup=back_menu(),parse_mode="HTML"); await call.answer()
+
+@dp.callback_query(F.data=="help")
+async def help_menu(call:CallbackQuery,bot:Bot):
+    if not await force_join_ok(bot,call.from_user.id): await call.answer("Join required channels/groups first.",show_alert=True); return
+    await db.set_active_tool(call.from_user.id,"support")
+    await call.message.edit_text("🆘 <b>Help & Support</b>\n\nSend your support message now. It will be delivered directly to the bot owner.",reply_markup=back_menu(),parse_mode="HTML"); await call.answer()
 
 @dp.message(Command("clear"))
-async def clear_command(message: Message):
-    await clear_chat_history(message.from_user.id)
-    await message.answer("🧹 Your AI Assistant conversation has been cleared.")
+async def clear(message:Message):
+    await db.clear_chat_history(message.from_user.id); await message.answer("🧹 Your AI conversation has been cleared.")
 
+async def admin_check(message):
+    if not await is_admin(message.from_user.id): await message.answer("⛔ Admin only."); return False
+    return True
 
-@dp.message(Command("help"))
-async def help_command(message: Message):
-    await message.answer(
-        "Use /start to open the main menu.\n"
-        "Select AI Assistant to chat naturally with OMNIMIND AI.\n"
-        "Use /clear to clear your AI conversation."
-    )
+@dp.message(Command("stats"))
+async def stats(message:Message):
+    if not await admin_check(message): return
+    subs=await db.list_subscriptions(); admins=await db.list_admins()
+    await message.answer(f"📊 OMNIMIND STATS\nUsers: {await db.get_user_count()}\nActive premium records: {len(subs)}\nAdditional admins: {len(admins)}")
 
+@dp.message(Command("broadcast"))
+async def broadcast(message:Message,bot:Bot):
+    if not await admin_check(message): return
+    content=message.text.partition(" ")[2].strip()
+    if not content: await message.answer("Usage: /Broadcast your announcement"); return
+    sent=0; failed=0
+    for uid in await db.get_all_users():
+        try: await bot.send_message(uid,content); sent+=1
+        except Exception: failed+=1
+    await message.answer(f"📣 Broadcast finished.\nSent: {sent}\nFailed: {failed}")
 
-@dp.message(Command("admin"))
-async def admin(message: Message):
-    if OWNER_ID and message.from_user.id == OWNER_ID:
-        count = await get_user_count()
-        await message.answer(
-            f"🛠 <b>Admin overview</b>\nRegistered users: <b>{count}</b>",
-            parse_mode="HTML",
-        )
-    else:
-        await message.answer("This command is for the bot administrator only.")
+@dp.message(Command("addprem"))
+async def addprem(message:Message):
+    if not await admin_check(message): return
+    parts=message.text.split()
+    if len(parts)!=4: await message.answer("Usage: /Addprem USER_ID PRO|ULTIMATE DAYS\nExample: /Addprem 123456789 PRO 30"); return
+    try: uid=int(parts[1]); plan=parts[2].upper(); days=int(parts[3])
+    except ValueError: await message.answer("Invalid user ID or duration."); return
+    if plan not in ("PRO","ULTIMATE") or days<1 or days>3650: await message.answer("Plan must be PRO or ULTIMATE and duration 1–3650 days."); return
+    await db.set_subscription(uid,plan,days,message.from_user.id)
+    await message.answer(f"✅ {plan} activated for {uid} for {days} day(s).")
 
+@dp.message(Command("delprem"))
+async def delprem(message:Message):
+    if not await admin_check(message): return
+    parts=message.text.split()
+    if len(parts)!=2: await message.answer("Usage: /Delperm USER_ID"); return
+    try: uid=int(parts[1])
+    except ValueError: await message.answer("Invalid user ID."); return
+    await db.delete_subscription(uid); await message.answer(f"Premium removed for {uid}.")
 
-@dp.callback_query(F.data == "back_home")
-async def back_home(callback: CallbackQuery):
-    await set_active_tool(callback.from_user.id, "main")
-    await callback.message.edit_text(
-        WELCOME_TEXT,
-        reply_markup=main_menu(),
-        parse_mode="HTML",
-    )
-    await callback.answer()
+@dp.message(Command("listperm"))
+async def listperm(message:Message):
+    if not await admin_check(message): return
+    rows=await db.list_subscriptions()
+    if not rows: await message.answer("No premium subscriptions recorded."); return
+    out="\n".join(f"{r['telegram_id']} — {r['plan']} — expires {r['expires_at']}" for r in rows)
+    await send_text(message,"💎 ACTIVE PREMIUM\n\n"+out)
 
+@dp.message(Command("setbank"))
+async def setbank(message:Message):
+    if not await admin_check(message): return
+    parts=message.text.partition(" ")[2].split("|")
+    if len(parts)!=3 or not all(x.strip() for x in parts): await message.answer("Usage: /Setbank Bank Name | Account Name | Account Number"); return
+    await db.set_setting("bank_name",parts[0].strip()); await db.set_setting("bank_account_name",parts[1].strip()); await db.set_setting("bank_account_number",parts[2].strip())
+    await message.answer("✅ Bank details updated. New payment requests will use these details.")
 
-@dp.callback_query(F.data == "assistant")
-async def open_assistant(callback: CallbackQuery):
-    await set_active_tool(callback.from_user.id, "assistant")
-    await callback.message.edit_text(
-        "🤖 <b>OMNIMIND AI Assistant</b>\n\n"
-        "You're now in chat mode. Send me any question or task and I'll help.\n\n"
-        "Examples:\n"
-        "• Explain a difficult topic.\n"
-        "• Translate or rewrite a message.\n"
-        "• Summarise long text.\n"
-        "• Generate ideas or help you solve a problem.\n\n"
-        "Send /clear to start a fresh conversation.",
-        reply_markup=back_menu(),
-        parse_mode="HTML",
-    )
-    await callback.answer("AI Assistant activated")
+@dp.message(Command("bank"))
+async def bank(message:Message):
+    if not await admin_check(message): return
+    await message.answer(f"Bank: {await db.get_setting('bank_name','Not set')}\nAccount name: {await db.get_setting('bank_account_name','Not set')}\nAccount number: {await db.get_setting('bank_account_number','Not set')}")
 
+@dp.message(Command("setforcejoin"))
+async def setforcejoin(message:Message):
+    if not await admin_check(message): return
+    raw=message.text.partition(" ")[2]
+    parts=[x.strip() for x in raw.split("|")]
+    if len(parts)!=3: await message.answer("Usage: /Setforcejoin @channel_or_group | Display name | https://t.me/join_link"); return
+    await db.add_force_join(parts[0],parts[1],parts[2]); await message.answer("✅ Force-join requirement saved. Make the bot an admin/member able to check membership in that chat.")
 
-@dp.callback_query(F.data.in_(set(TOOL_MESSAGES.keys())))
-async def menu_router(callback: CallbackQuery):
-    data = callback.data
-    await set_active_tool(callback.from_user.id, data)
+@dp.message(Command("delforcejoin"))
+async def delforcejoin(message:Message):
+    if not await admin_check(message): return
+    chat=message.text.partition(" ")[2].strip()
+    if not chat: await message.answer("Usage: /Delforcejoin @channel_or_group"); return
+    await db.remove_force_join(chat); await message.answer("Force-join requirement removed.")
 
-    message_text = TOOL_MESSAGES[data]
-    if data == "account":
-        message_text = message_text.format(user_id=callback.from_user.id)
+@dp.message(Command("listforcejoin"))
+async def listforcejoin(message:Message):
+    if not await admin_check(message): return
+    items=await db.list_force_join()
+    await message.answer("\n".join(f"{x['chat_id']} — {x['title']} — {x['invite_url']}" for x in items) if items else "No force-join requirements set.")
 
-    await callback.message.edit_text(
-        message_text,
-        reply_markup=back_menu(),
-        parse_mode="HTML",
-    )
-    await callback.answer()
+@dp.message(Command("addadmin"))
+async def addadmin(message:Message):
+    if message.from_user.id!=OWNER_ID: await message.answer("Only the owner can add admins."); return
+    try: uid=int(message.text.split()[1]); await db.add_admin(uid); await message.answer(f"Admin added: {uid}")
+    except (IndexError,ValueError): await message.answer("Usage: /Addadmin USER_ID")
 
+@dp.message(Command("deladmin"))
+async def deladmin(message:Message):
+    if message.from_user.id!=OWNER_ID: await message.answer("Only the owner can remove admins."); return
+    try: uid=int(message.text.split()[1]); await db.remove_admin(uid); await message.answer(f"Admin removed: {uid}")
+    except (IndexError,ValueError): await message.answer("Usage: /Deladmin USER_ID")
+
+@dp.message(Command("reply"))
+async def reply_user(message:Message,bot:Bot):
+    if not await admin_check(message): return
+    parts=message.text.split(maxsplit=2)
+    if len(parts)<3: await message.answer("Usage: /Reply USER_ID your message"); return
+    try: await bot.send_message(int(parts[1]),parts[2]); await message.answer("✅ Reply sent.")
+    except Exception as e: await message.answer("Could not send reply: "+str(e)[:200])
+
+@dp.message(F.photo | F.document)
+async def payment_proof(message:Message,bot:Bot):
+    caption=message.caption or ""
+    if not caption.upper().startswith("PAYMENT "):
+        return
+    if not OWNER_ID: return
+    try: payment_id=int(caption.split()[1])
+    except (IndexError,ValueError): await message.answer("Invalid payment reference. Please use the reference shown in payment instructions."); return
+    try:
+        await bot.forward_message(OWNER_ID,message.chat.id,message.message_id)
+        await bot.send_message(OWNER_ID,f"💳 Payment proof submitted. Reference: {payment_id}\nUser: {message.from_user.id}\nVerify the actual bank credit before granting premium. Use /Addprem {message.from_user.id} PRO 30 or /Addprem {message.from_user.id} ULTIMATE 30")
+        await message.answer("✅ Your payment proof has been sent to the owner for manual verification. Premium is not active until the transfer is confirmed.")
+    except Exception: logger.exception("Payment proof forwarding failed"); await message.answer("I couldn't forward the proof. Please contact support.")
 
 @dp.message(F.text)
-async def handle_user_text(message: Message, bot: Bot):
-    if message.from_user is None:
+async def user_text(message:Message,bot:Bot):
+    uid=message.from_user.id
+    if not await force_join_ok(bot,uid): await force_join_prompt(message,bot); return
+    active=await db.get_active_tool(uid)
+    if active=="support":
+        if OWNER_ID:
+            try:
+                await bot.send_message(OWNER_ID,f"🆘 SUPPORT MESSAGE\nFrom: {message.from_user.full_name}\nUser ID: {uid}\nUsername: @{message.from_user.username or 'none'}\n\n{message.text}")
+                await message.answer("✅ Your message has been delivered to support.")
+            except Exception: await message.answer("Support delivery failed. Please try again later.")
+        else: await message.answer("Support is temporarily unavailable.")
         return
-
-    active_tool = await get_active_tool(message.from_user.id)
-    if active_tool != "assistant":
+    if active not in FEATURES: return
+    ok,reason=await access_status(uid,active,bot)
+    if not ok:
+        if reason=="paid": await message.answer("🔒 This feature requires Pro or Ultimate. Open Premium Membership from /start.")
+        elif reason=="limit": await message.answer("⏳ You've reached today's limit. Upgrade your plan for more usage.")
+        else: await force_join_prompt(message,bot)
         return
-
-    user_text = (message.text or "").strip()
-    if not user_text:
-        return
-
-    if len(user_text) > 8000:
-        await message.answer(
-            "That message is too long. Please send a shorter message "
-            "(under 8,000 characters)."
-        )
-        return
-
-    await add_chat_message(message.from_user.id, "user", user_text)
-    history = await get_chat_history(message.from_user.id, limit=12)
-    await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
-
+    if len(message.text)>8000: await message.answer("Please keep your request under 8,000 characters."); return
+    history=await db.get_chat_history(uid,10) if active=="assistant" else []
+    history.append({"role":"user","content":message.text})
+    system=BASE_SYSTEM+"\n\nCurrent tool: "+FEATURES[active]+".\n"+TOOL_PROMPTS[active]
+    await bot.send_chat_action(message.chat.id,ChatAction.TYPING)
     try:
-        answer, provider = await generate_ai_reply(history)
-        await add_chat_message(message.from_user.id, "assistant", answer)
-        await send_long_message(message, answer)
-        logger.info(
-            "AI reply completed using %s for user %s",
-            provider,
-            message.from_user.id,
-        )
-    except Exception:
-        logger.exception("AI Assistant request failed")
-        await message.answer(
-            "⚠️ OMNIMIND AI couldn't get a response right now.\n"
-            "Please try again in a little while. If the problem continues, "
-            "contact support."
-        )
+        answer,provider=await generate_ai(history,system)
+        await send_text(message,answer)
+        if active=="assistant":
+            await db.add_chat_message(uid,"user",message.text); await db.add_chat_message(uid,"assistant",answer)
+        if not await is_admin(uid): await db.increment_usage(uid,active)
+        logger.info("%s response via %s for %s",active,provider,uid)
+    except Exception as exc:
+        logger.exception("Tool request failed"); await message.answer("⚠️ OMNIMIND AI couldn't complete that request right now. Please try again shortly.")
 
-
-async def health(request):
-    return web.Response(text="OMNIMIND AI is running.")
-
-
+async def health(request): return web.Response(text="OMNIMIND AI is running.")
 async def start_health_server():
-    app = web.Application()
-    app.router.add_get("/", health)
-    app.router.add_get("/health", health)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    logger.info("Health server listening on port %s", PORT)
-
+    app=web.Application(); app.router.add_get("/",health); app.router.add_get("/health",health)
+    runner=web.AppRunner(app); await runner.setup(); await web.TCPSite(runner,"0.0.0.0",PORT).start()
 
 async def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN environment variable is missing.")
-
-    if not any([
-        OPENROUTER_API_KEY and OPENROUTER_MODEL,
-        GROQ_API_KEY and GROQ_MODEL,
-        GEMINI_API_KEY and GEMINI_MODEL,
-        CEREBRAS_API_KEY and CEREBRAS_MODEL,
-    ]):
-        logger.warning(
-            "No complete AI provider configuration found. "
-            "Add provider keys and model names in Render Environment."
-        )
-
-    await init_db()
-    bot = Bot(BOT_TOKEN)
-    await start_health_server()
-    logger.info("Starting OMNIMIND AI polling...")
+    if not BOT_TOKEN: raise RuntimeError("BOT_TOKEN environment variable is missing.")
+    if not OWNER_ID: raise RuntimeError("OWNER_ID environment variable is missing. Set it to your Telegram numeric ID.")
+    await db.init_db(); bot=Bot(BOT_TOKEN); await start_health_server()
+    logger.info("OMNIMIND AI polling started")
     await dp.start_polling(bot)
 
-
-if __name__ == "__main__":
-    asyncio.run(main())
+if __name__=="__main__": asyncio.run(main())
