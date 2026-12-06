@@ -3,10 +3,18 @@ from datetime import datetime
 from aiohttp import web, ClientSession, ClientTimeout
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeDefault, BotCommandScopeChat
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, BotCommandScopeDefault, BotCommandScopeChat, BufferedInputFile
 from aiogram.enums import ChatAction, ChatMemberStatus
 from google import genai
 import database as db
+from io import BytesIO
+from xml.sax.saxutils import escape
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_LEFT
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, HRFlowable, KeepTogether
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 logger = logging.getLogger("omnimind-ai")
@@ -157,7 +165,70 @@ CV_INTAKE_PROMPT = ("📄 <b>CV MAKER — DETAILS TO PROVIDE</b>\n\n"
 "11. Projects, volunteering or achievements (optional): \n"
 "12. Languages (optional): \n\n"
 "Do not send passwords, bank details or other sensitive information. "
-"I will ask for any important missing details and will never invent qualifications or experience.")
+"I will ask for any important missing details and will never invent qualifications or experience.\n\nOnce you send your details, OMNIMIND AI will prepare your CV and send it as a downloadable PDF document.")
+
+def build_cv_pdf(cv_text: str) -> bytes:
+    """Render the AI-generated CV as a clean, downloadable A4 PDF."""
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=A4, rightMargin=19*mm, leftMargin=19*mm,
+        topMargin=18*mm, bottomMargin=18*mm,
+        title="OMNIMIND AI - CV", author="OMNIMIND AI"
+    )
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "CVTitle", parent=styles["Title"], fontName="Helvetica-Bold",
+        fontSize=19, leading=23, textColor=colors.HexColor("#172554"),
+        alignment=TA_CENTER, spaceAfter=5*mm
+    )
+    heading_style = ParagraphStyle(
+        "CVHeading", parent=styles["Heading2"], fontName="Helvetica-Bold",
+        fontSize=11, leading=14, textColor=colors.HexColor("#164E8A"),
+        spaceBefore=4*mm, spaceAfter=1.5*mm, keepWithNext=True
+    )
+    body_style = ParagraphStyle(
+        "CVBody", parent=styles["BodyText"], fontName="Helvetica",
+        fontSize=9.5, leading=13, textColor=colors.HexColor("#202124"),
+        alignment=TA_LEFT, spaceAfter=1.5*mm
+    )
+    bullet_style = ParagraphStyle("CVBullet", parent=body_style, leftIndent=5*mm, firstLineIndent=-3*mm)
+    story = []
+    lines = clean_ai_formatting(cv_text).split("\n")
+    first_nonempty = True
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            if story and not isinstance(story[-1], Spacer):
+                story.append(Spacer(1, 1.2*mm))
+            continue
+        # Strip common markdown heading markers and convert plain text safely.
+        line = re.sub(r"^#{1,6}\s*", "", line)
+        line = re.sub(r"^[-•]\s*", "• ", line)
+        safe = escape(line).replace("&lt;br&gt;", "<br/>")
+        if first_nonempty:
+            story.append(Paragraph(safe, title_style))
+            story.append(HRFlowable(width="100%", thickness=0.8, color=colors.HexColor("#94A3B8"), spaceAfter=3*mm))
+            first_nonempty = False
+        elif line.endswith(":") or (len(line) < 65 and line.isupper()):
+            story.append(Paragraph(safe.rstrip(":"), heading_style))
+        elif line.startswith("• "):
+            story.append(Paragraph("• " + escape(line[2:]), bullet_style))
+        else:
+            story.append(Paragraph(safe, body_style))
+    if not story:
+        story = [Paragraph("Curriculum Vitae", title_style), Paragraph("No CV content was generated. Please try again.", body_style)]
+    def footer(canvas, document):
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+        canvas.line(19*mm, 13*mm, A4[0]-19*mm, 13*mm)
+        canvas.setFont("Helvetica", 8)
+        canvas.setFillColor(colors.HexColor("#64748B"))
+        canvas.drawString(19*mm, 8*mm, "Created with OMNIMIND AI")
+        canvas.drawRightString(A4[0]-19*mm, 8*mm, f"Page {document.page}")
+        canvas.restoreState()
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    return buffer.getvalue()
+
 
 async def configure_bot_commands(bot):
     # Telegram command names must be lowercase. Admin commands are exposed only
@@ -428,7 +499,13 @@ async def user_text(message:Message,bot:Bot):
     await bot.send_chat_action(message.chat.id,ChatAction.TYPING)
     try:
         answer,provider=await generate_ai(history,system)
-        await send_text(message,answer)
+        if active == "cv":
+            pdf_bytes = build_cv_pdf(answer)
+            document = BufferedInputFile(pdf_bytes, filename=f"OMNIMIND_CV_{uid}.pdf")
+            await message.answer("✅ Your CV is ready. Download the PDF below. Please review all details before using it.")
+            await message.answer_document(document, caption="📄 Your downloadable CV — created with OMNIMIND AI")
+        else:
+            await send_text(message,answer)
         if active=="assistant":
             await db.add_chat_message(uid,"user",message.text); await db.add_chat_message(uid,"assistant",answer)
         if not await is_admin(uid): await db.increment_usage(uid,active)
