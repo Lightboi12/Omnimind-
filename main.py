@@ -1,4 +1,6 @@
+import os
 import sys
+import logging
 print("PYTHON EXECUTABLE:", sys.executable, flush=True)
 
 import aiohttp
