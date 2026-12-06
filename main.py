@@ -1,6 +1,8 @@
-import asyncio
-import logging
-import os
+import sys
+print("PYTHON EXECUTABLE:", sys.executable, flush=True)
+
+import aiohttp
+print("AIOHTTP VERSION:", aiohttp.__version__, flush=True)
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
