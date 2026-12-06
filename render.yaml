@@ -2,7 +2,7 @@ services:
   - type: web
     name: omnimind-ai
     runtime: python
-    buildCommand: pip install -r requirements.txt
+    buildCommand: python -m pip install --only-binary=:all: -r requirements.txt
     startCommand: python main.py
     envVars:
       - key: PYTHON_VERSION
