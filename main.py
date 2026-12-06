@@ -16,8 +16,9 @@ from aiogram.enums import ChatAction
 
 from google import genai
 
-from database import (
 import re
+
+from database import (
     init_db,
     register_user,
     get_user_count,
