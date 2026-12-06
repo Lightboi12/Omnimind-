@@ -2,8 +2,8 @@ services:
   - type: web
     name: omnimind-ai
     runtime: python
-    buildCommand: pip install -r requirements.txt
-    startCommand: python main.py
+    buildCommand: python3 -m pip install -r requirements.txt
+    startCommand: python3 main.py
     envVars:
       - key: BOT_TOKEN
         sync: false
@@ -15,4 +15,3 @@ services:
       name: omnimind-data
       mountPath: /data
       sizeGB: 1
-      
